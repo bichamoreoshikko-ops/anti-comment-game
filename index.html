@@ -27,6 +27,7 @@
   color-scheme: dark;
 }
 html, body { height: 100%; }
+[hidden] { display: none !important; }
 body { background: var(--bg); color: var(--ink); font-family: var(--body); overflow: hidden; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
 #app { position: relative; height: 100%; max-width: 520px; margin: 0 auto; overflow: hidden;
   background: radial-gradient(120% 70% at 50% 0%, var(--stage2), var(--stage) 60%, var(--bg)); }
@@ -290,7 +291,9 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
 <script>
 (() => {
   // ===== Ads stub: replace only this object with a real SDK =====
-  // 今は広告なしで公開する。ADS_ON を true にすると、復活の前にダミー広告（3秒）が出る
+  // 今は広告なし・復活なしで公開する。REVIVE_ON を true にすると「1回だけ復活」ボタンが出る
+  // ADS_ON も true にすると、復活の前にダミー広告（3秒）が出る
+  const REVIVE_ON = false;
   const ADS_ON = false;
   const Ads = {
     showRewarded() {
@@ -305,7 +308,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
 
   // ===== アクセス解析（Google アナリティクス 4）=====
   // GA_ID に測定 ID（G- から始まる）を入れると、公開ページ（○○.github.io）でだけ集計する。空なら何もしない
-  const GA_ID = '';
+  const GA_ID = 'G-MJ4HFCV0PH';
   const track = (() => {
     if (!GA_ID || !/\.github\.io$/.test(location.hostname)) return () => {};
     window.dataLayer = window.dataLayer || [];
@@ -772,7 +775,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
     const v = Math.floor(S.viewers), isNew = v > best;
     if (isNew) { best = v; store.set('enjou_best', best); }
     pendingRec = { score: v, at: Date.now() };
-    if (S.revived) commitScore(); // もう復活できないので、すぐ記録する
+    if (S.revived || !REVIVE_ON) commitScore(); // もう復活できないので、すぐ記録する
     track('game_over', { viewers: v, seconds: S.t | 0, revived: S.revived ? 1 : 0 });
     const rank = RANKS.filter(r => v >= r[0]).pop()[1];
     $('#finalScore').textContent = v.toLocaleString();
@@ -822,6 +825,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
 
   $('#retryBtn').onclick = start;
   $('#reviveBtn').onclick = revive;
+  if (!REVIVE_ON) $('#reviveBtn').style.display = 'none';
   $('#shareBtn').addEventListener('click', () => track('share'));
   $('#resumeBtn').onclick = () => setPause(false);
   $('#pauseBtn').onclick = () => setPause(true);
@@ -942,7 +946,8 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
   }
 
   // --- 記録 ---
-  // 復活（広告）があるので、ゲームオーバー時の記録は「もう一度」やランキングを開いたとき・画面を離れたときに確定する
+  // 復活なし（REVIVE_ON = false）のときは、炎上した時点で記録する
+  // 復活ありのときは、ゲームオーバー時の記録は「もう一度」やランキングを開いたとき・画面を離れたときに確定する
   let pendingRec = null, lastRecord = null;
   function commitScore() {
     if (!pendingRec) return;

@@ -509,7 +509,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
   const REWARD_STEP = 10000;
   const REWARD_SOUND = true; // false にすると動画の音を出さない
   // 動画の音の大きさ。1 = 読み上げと同じくらいの大きさ（動画ごとに自動でそろえる）。大きすぎ・小さすぎるときはここを変える
-  const REWARD_VOL = 1;
+  const REWARD_VOL = 2.5;
   const VOICE_LEVEL = 0.083; // 読み上げ音声（VOICEVOX）の平均的な大きさ（実効値。300個の音声で測った中央値）
   const bgvs = [$('#bgv0'), $('#bgv1')];
   const rw = { cur: -1, gen: 0, buf: null, src: null, gain: null, files: new Map() };
@@ -537,7 +537,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
         return new Promise(res => {
           try { actx.decodeAudioData(ab, b => res(b), () => res(null)); } catch (e) { res(null); }
         }).then(buf => {
-          if (buf) { const l = loudness(buf); buf.lev = l ? Math.min(8, VOICE_LEVEL / l) : 1; }
+          if (buf) { const l = loudness(buf); buf.lev = l ? Math.min(12, VOICE_LEVEL / l) : 1; }
           return { url, buf };
         });
       }).catch(() => null);

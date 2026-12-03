@@ -470,7 +470,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
   // kind: 'bad' は波音リツ（クイーン）、それ以外は波音リツ（ノーマル）。
   // 応援コメ（下ネタ以外）は半々で冥鳴ひまり（h:）が読む。prio=true は今の読み上げに割り込む
   function say(text, prio, kind) {
-    if (!tts) return;
+    if (!tts || rewardLoud()) return; // ご褒美動画の音が鳴っている間は読まない
     let key = (kind === 'bad' ? 'b:' : 'g:') + text;
     if (kind === 'good' && vox.idx && vox.idx['h:' + text] && voxHas('h:' + text) && Math.random() < .5) key = 'h:' + text;
     if (voxOn() && voxHas(key)) {
@@ -490,7 +490,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
     if (actx && actx.state === 'suspended') actx.resume();
   }
   function sayLine(key, text, pitch) { // 「配信開始！」などのシステム音声
-    if (!tts) return;
+    if (!tts || rewardLoud()) return;
     if (voxOn() && vox.idx[key] && voxHas(key)) { voxStop(); voxPlay(key); return; }
     if (!synth) return;
     try { loadVoice(); synth.cancel(); speakNow(text, TTS_RATES[ttsRate][0], pitch); } catch (e) {}
@@ -503,74 +503,105 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
   // ===== ご褒美動画（同接 1万人ごとに背景で流す）=====
   // index.html と同じ場所に reward1.mp4（1万人）, reward2.mp4（2万人）, reward3.mp4（3万人）… を置くと流れる。
   // その番号のファイルがなければ何も起こらない。動画は1回流れたら消える（次の1万人で次の動画に切り替わる）
+  // 動画の音は、読み上げと同じ Web Audio で鳴らす（スマホは「タップしていないときの動画の音」を止めることがあるため）。
+  // そのため動画ファイルは一度まるごと読み込み、映像は音なしで流し、音だけ別に合わせて鳴らす。
+  // 動画の音が鳴っている間はコメントを読み上げない
   const REWARD_STEP = 10000;
   const REWARD_SOUND = true; // false にすると動画の音を出さない
-  // 動画の音の大きさ（1 = 元の音量）。読み上げ（1）より小さめにして、読み上げ中はさらに下げる
-  const REWARD_VOL = .35, REWARD_DUCK = .12;
+  // 動画の音の大きさ。1 = 読み上げと同じくらいの大きさ（動画ごとに自動でそろえる）。大きすぎ・小さすぎるときはここを変える
+  const REWARD_VOL = 1;
+  const VOICE_LEVEL = 0.083; // 読み上げ音声（VOICEVOX）の平均的な大きさ（実効値。300個の音声で測った中央値）
   const bgvs = [$('#bgv0'), $('#bgv1')];
-  const rw = { cur: -1, gen: 0, gain: null, ready: false, target: -1 };
-  // スマホ（特に iPhone）は「タップした瞬間」でないと動画の音を出せないので、
-  // 配信開始ボタンを押したときに無音を一瞬再生して、2つの動画の枠を音ありで使えるようにしておく。
-  // 音は Web Audio を通して、音量を細かく調整する（iPhone は動画の音量を直接変えられないため）
-  function silentWav() {
-    const n = 800, b = new ArrayBuffer(44 + n * 2), d = new DataView(b);
-    const w = (o, s) => { for (let i = 0; i < s.length; i++) d.setUint8(o + i, s.charCodeAt(i)); };
-    w(0, 'RIFF'); d.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
-    d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true); d.setUint32(24, 8000, true);
-    d.setUint32(28, 16000, true); d.setUint16(32, 2, true); d.setUint16(34, 16, true); w(36, 'data'); d.setUint32(40, n * 2, true);
-    return new Blob([b], { type: 'audio/wav' });
+  const rw = { cur: -1, gen: 0, buf: null, src: null, gain: null, files: new Map() };
+  // 音の大きさ（声などが鳴っている部分だけの実効値）
+  function loudness(buf) {
+    const ch = [], win = Math.max(1, buf.sampleRate * .05 | 0);
+    for (let c = 0; c < buf.numberOfChannels; c++) ch.push(buf.getChannelData(c));
+    let sum = 0, cnt = 0;
+    for (let i = 0; i + win <= buf.length; i += win) {
+      let s = 0, k = 0;
+      for (let j = i; j < i + win; j += 4) for (const d of ch) { s += d[j] * d[j]; k++; }
+      const ms = s / k;
+      if (ms > 1e-4) { sum += ms; cnt++; } // -40dB より小さいところ（無音・ほぼ無音）は数えない
+    }
+    return cnt ? Math.sqrt(sum / cnt) : 0;
   }
-  function rewardAudioInit() { // 配信開始ボタンの中で呼ぶ
-    if (!REWARD_SOUND || rw.ready) return;
-    rw.ready = true;
-    try {
-      if (actx && actx.createMediaElementSource) {
-        const g = actx.createGain(); g.gain.value = 0; g.connect(actx.destination);
-        for (const v of bgvs) actx.createMediaElementSource(v).connect(g);
-        rw.gain = g;
-      }
-    } catch (e) { rw.gain = null; }
-    try {
-      const url = URL.createObjectURL(silentWav());
-      for (const v of bgvs) {
-        v.muted = false; v.src = url;
-        const p = v.play(); if (p && p.then) p.then(() => v.pause(), () => {});
-      }
-    } catch (e) {}
+  // reward{n}.mp4 を読み込む → { url: 映像用, buf: 音 }。ファイルがなければ null
+  function rewardLoad(n) {
+    let p = rw.files.get(n);
+    if (!p) {
+      p = fetch('reward' + n + '.mp4').then(r => r.ok ? r.arrayBuffer() : null).then(ab => {
+        if (!ab) return null;
+        const url = URL.createObjectURL(new Blob([ab], { type: 'video/mp4' }));
+        if (!REWARD_SOUND || !actx) return { url, buf: null };
+        return new Promise(res => {
+          try { actx.decodeAudioData(ab, b => res(b), () => res(null)); } catch (e) { res(null); }
+        }).then(buf => {
+          if (buf) { const l = loudness(buf); buf.lev = l ? Math.min(8, VOICE_LEVEL / l) : 1; }
+          return { url, buf };
+        });
+      }).catch(() => null);
+      rw.files.set(n, p);
+    }
+    return p;
   }
-  // 毎フレーム呼ぶ：読み上げ中は動画の音を下げる。音OFFのときは消す
-  function rewardMix() {
-    const v = bgvs[rw.cur]; if (!v || !REWARD_SOUND) return;
-    const busy = !!vox.src || performance.now() < ttsBusyUntil;
-    const t = !sound ? 0 : busy ? REWARD_DUCK : REWARD_VOL;
-    if (t === rw.target) return;
-    rw.target = t;
-    if (rw.gain) rw.gain.gain.setTargetAtTime(t, actx.currentTime, .08);
-    else try { v.volume = t; } catch (e) {}
+  function rewardForget(below) { // 流し終わった動画をメモリから消す
+    for (const [k, p] of rw.files) if (k < below) {
+      rw.files.delete(k);
+      p.then(r => { if (r) setTimeout(() => URL.revokeObjectURL(r.url), 3000); });
+    }
   }
-  function rwPlay(v) {
-    const p = v.play();
-    if (p && p.catch) p.catch(() => { if (!v.muted) { v.muted = true; v.play().catch(() => {}); } });
+  function rwAudioStop() { const s = rw.src; rw.src = null; if (s) try { s.stop(); } catch (e) {} }
+  function rwAudioStart(v) {
+    rwAudioStop();
+    if (!rw.buf || !actx) return;
+    if (!rw.gain) { // 音割れしないように、最後にリミッターを通す
+      rw.gain = actx.createGain();
+      const c = actx.createDynamicsCompressor();
+      c.threshold.value = -3; c.knee.value = 3; c.ratio.value = 20; c.attack.value = .002; c.release.value = .15;
+      rw.gain.connect(c); c.connect(actx.destination);
+    }
+    rewardMix();
+    const s = actx.createBufferSource(); s.buffer = rw.buf; s.connect(rw.gain);
+    s.start(0, Math.max(0, Math.min(v.currentTime, rw.buf.duration - .05)));
+    rw.src = s;
   }
+  // 動画の音は「効果音」と「読み上げ」の両方を OFF にしたときだけ消す
+  const rewardAudible = () => sound || tts;
+  // 毎フレーム呼ぶ：ON/OFF の切り替えをすぐ反映する
+  function rewardMix() { if (rw.gain && rw.buf) rw.gain.gain.value = rewardAudible() ? rw.buf.lev * REWARD_VOL : 0; }
+  // 動画の音が鳴っている間は読み上げをしない
+  const rewardLoud = () => rw.cur >= 0 && !!rw.buf && rewardAudible();
+  function rwPlay(v) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
   function rwOff(v) {
     v.classList.remove('on');
     setTimeout(() => { if (!v.classList.contains('on')) try { v.pause(); } catch (e) {} }, 900);
   }
   function rewardShow(n) {
     const g = ++rw.gen, i = rw.cur === 0 ? 1 : 0, v = bgvs[i];
-    v.onerror = () => { v.onerror = v.oncanplay = null; }; // ファイルがない → 何もしない（今流れている動画もそのまま）
-    v.oncanplay = () => {
-      v.onerror = v.oncanplay = null;
-      if (g !== rw.gen) return;
-      if (rw.cur >= 0) rwOff(bgvs[rw.cur]);
-      rw.cur = i; rw.target = -1; v.muted = !REWARD_SOUND; v.classList.add('on');
-      if (!rw.gain) try { v.volume = sound ? REWARD_VOL : 0; } catch (e) {}
-      if (mode === 'play') rwPlay(v);
-    };
-    v.onended = () => { if (rw.cur === i) { rwOff(v); rw.cur = -1; } };
-    v.src = 'reward' + n + '.mp4'; v.load();
+    rewardLoad(n).then(f => {
+      if (!f || g !== rw.gen) return; // ファイルがない → 何もしない（今流れている動画もそのまま）
+      v.onerror = () => { v.onerror = v.oncanplay = null; };
+      v.oncanplay = () => {
+        v.onerror = v.oncanplay = null;
+        if (g !== rw.gen) return;
+        if (rw.cur >= 0) rwOff(bgvs[rw.cur]);
+        rwAudioStop();
+        rw.cur = i; rw.buf = f.buf; v.muted = true; v.classList.add('on');
+        rewardForget(n);
+        if (rewardLoud()) hush(); // 読み上げ中のコメントを止める
+        if (mode === 'play') rwPlay(v);
+      };
+      // 映像に合わせて音を鳴らす・止める（一時停止から戻ったときも、映像の位置から鳴らし直す）
+      v.onplaying = () => { if (rw.cur === i) rwAudioStart(v); };
+      v.onpause = v.onwaiting = () => { if (rw.cur === i) rwAudioStop(); };
+      v.onended = () => { if (rw.cur === i) { rwOff(v); rwAudioStop(); rw.cur = -1; rw.buf = null; } };
+      v.src = f.url; v.load();
+    });
   }
-  function rewardStop() { rw.gen++; if (rw.cur >= 0) rwOff(bgvs[rw.cur]); rw.cur = -1; }
+  // 次の 1万人に近づいたら（あと3,000人）、先に読み込んでおく
+  function rewardPrefetch(viewers, m) { if ((m + 1) * REWARD_STEP - viewers < 3000) rewardLoad(m + 1); }
+  function rewardStop() { rw.gen++; if (rw.cur >= 0) rwOff(bgvs[rw.cur]); rwAudioStop(); rw.cur = -1; rw.buf = null; }
   function rewardPause(on) { const v = bgvs[rw.cur]; if (!v) return; if (on) v.pause(); else rwPlay(v); }
   const RANKS = [[0, '最近始めたビギナー'], [300, 'Eランク配信者'], [600, 'D1ランク配信者'], [1000, 'D2ランク配信者'], [1500, 'D3ランク配信者'], [2200, 'C1ランク配信者'], [3000, 'C2ランク配信者'], [4000, 'C3ランク配信者'], [5500, 'Bランク配信者'], [8000, 'Aランク配信者'], [20000, 'スターライバー']];
 
@@ -785,7 +816,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
     if (S.shield > 0) S.shield -= dt;
     const m = Math.floor(S.viewers / REWARD_STEP); // 同接 1万人ごとにご褒美動画
     if (m > S.rewardM) { S.rewardM = m; if (mode === 'play') rewardShow(m); }
-    rewardMix();
+    rewardPrefetch(S.viewers, S.rewardM); rewardMix();
     const kx = (keys.ArrowRight || keys.d ? 1 : 0) - (keys.ArrowLeft || keys.a ? 1 : 0);
     const ky = (keys.ArrowDown || keys.s ? 1 : 0) - (keys.ArrowUp || keys.w ? 1 : 0);
     if (kx || ky) { const k = Math.hypot(kx, ky); P.x += kx / k * W * .9 * dt; P.y += ky / k * W * .9 * dt; clampP(); }
@@ -921,7 +952,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
   function showBest() { $('#bestTitle').textContent = best ? `自己ベスト 同接 ${best.toLocaleString()}` : ''; }
   async function start() {
     commitScore();
-    ensureAudio(); unlockTts(); rewardAudioInit();
+    ensureAudio(); unlockTts();
     try { await document.fonts.load('800 16px "M PLUS Rounded 1c"'); } catch (e) {}
     $('#title').hidden = true; $('#over').hidden = true; $('#hud').hidden = false;
     rewardStop(); resize(); newGame(); lastV = lastT = lastC = -1; mode = 'play';

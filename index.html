@@ -504,9 +504,50 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
   // index.html と同じ場所に reward1.mp4（1万人）, reward2.mp4（2万人）, reward3.mp4（3万人）… を置くと流れる。
   // その番号のファイルがなければ何も起こらない。動画は1回流れたら消える（次の1万人で次の動画に切り替わる）
   const REWARD_STEP = 10000;
-  const REWARD_SOUND = false; // true にすると動画の音も出す（スマホで音が出せないときは音なしで流す）
+  const REWARD_SOUND = true; // false にすると動画の音を出さない
+  // 動画の音の大きさ（1 = 元の音量）。読み上げ（1）より小さめにして、読み上げ中はさらに下げる
+  const REWARD_VOL = .35, REWARD_DUCK = .12;
   const bgvs = [$('#bgv0'), $('#bgv1')];
-  const rw = { cur: -1, gen: 0 };
+  const rw = { cur: -1, gen: 0, gain: null, ready: false, target: -1 };
+  // スマホ（特に iPhone）は「タップした瞬間」でないと動画の音を出せないので、
+  // 配信開始ボタンを押したときに無音を一瞬再生して、2つの動画の枠を音ありで使えるようにしておく。
+  // 音は Web Audio を通して、音量を細かく調整する（iPhone は動画の音量を直接変えられないため）
+  function silentWav() {
+    const n = 800, b = new ArrayBuffer(44 + n * 2), d = new DataView(b);
+    const w = (o, s) => { for (let i = 0; i < s.length; i++) d.setUint8(o + i, s.charCodeAt(i)); };
+    w(0, 'RIFF'); d.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+    d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true); d.setUint32(24, 8000, true);
+    d.setUint32(28, 16000, true); d.setUint16(32, 2, true); d.setUint16(34, 16, true); w(36, 'data'); d.setUint32(40, n * 2, true);
+    return new Blob([b], { type: 'audio/wav' });
+  }
+  function rewardAudioInit() { // 配信開始ボタンの中で呼ぶ
+    if (!REWARD_SOUND || rw.ready) return;
+    rw.ready = true;
+    try {
+      if (actx && actx.createMediaElementSource) {
+        const g = actx.createGain(); g.gain.value = 0; g.connect(actx.destination);
+        for (const v of bgvs) actx.createMediaElementSource(v).connect(g);
+        rw.gain = g;
+      }
+    } catch (e) { rw.gain = null; }
+    try {
+      const url = URL.createObjectURL(silentWav());
+      for (const v of bgvs) {
+        v.muted = false; v.src = url;
+        const p = v.play(); if (p && p.then) p.then(() => v.pause(), () => {});
+      }
+    } catch (e) {}
+  }
+  // 毎フレーム呼ぶ：読み上げ中は動画の音を下げる。音OFFのときは消す
+  function rewardMix() {
+    const v = bgvs[rw.cur]; if (!v || !REWARD_SOUND) return;
+    const busy = !!vox.src || performance.now() < ttsBusyUntil;
+    const t = !sound ? 0 : busy ? REWARD_DUCK : REWARD_VOL;
+    if (t === rw.target) return;
+    rw.target = t;
+    if (rw.gain) rw.gain.gain.setTargetAtTime(t, actx.currentTime, .08);
+    else try { v.volume = t; } catch (e) {}
+  }
   function rwPlay(v) {
     const p = v.play();
     if (p && p.catch) p.catch(() => { if (!v.muted) { v.muted = true; v.play().catch(() => {}); } });
@@ -522,7 +563,8 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
       v.onerror = v.oncanplay = null;
       if (g !== rw.gen) return;
       if (rw.cur >= 0) rwOff(bgvs[rw.cur]);
-      rw.cur = i; v.muted = !(REWARD_SOUND && sound); v.classList.add('on');
+      rw.cur = i; rw.target = -1; v.muted = !REWARD_SOUND; v.classList.add('on');
+      if (!rw.gain) try { v.volume = sound ? REWARD_VOL : 0; } catch (e) {}
       if (mode === 'play') rwPlay(v);
     };
     v.onended = () => { if (rw.cur === i) { rwOff(v); rw.cur = -1; } };
@@ -743,6 +785,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
     if (S.shield > 0) S.shield -= dt;
     const m = Math.floor(S.viewers / REWARD_STEP); // 同接 1万人ごとにご褒美動画
     if (m > S.rewardM) { S.rewardM = m; if (mode === 'play') rewardShow(m); }
+    rewardMix();
     const kx = (keys.ArrowRight || keys.d ? 1 : 0) - (keys.ArrowLeft || keys.a ? 1 : 0);
     const ky = (keys.ArrowDown || keys.s ? 1 : 0) - (keys.ArrowUp || keys.w ? 1 : 0);
     if (kx || ky) { const k = Math.hypot(kx, ky); P.x += kx / k * W * .9 * dt; P.y += ky / k * W * .9 * dt; clampP(); }
@@ -878,7 +921,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: 
   function showBest() { $('#bestTitle').textContent = best ? `自己ベスト 同接 ${best.toLocaleString()}` : ''; }
   async function start() {
     commitScore();
-    ensureAudio(); unlockTts();
+    ensureAudio(); unlockTts(); rewardAudioInit();
     try { await document.fonts.load('800 16px "M PLUS Rounded 1c"'); } catch (e) {}
     $('#title').hidden = true; $('#over').hidden = true; $('#hud').hidden = false;
     rewardStop(); resize(); newGame(); lastV = lastT = lastC = -1; mode = 'play';
